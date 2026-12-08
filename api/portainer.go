@@ -11,6 +11,7 @@ import (
 	gittypes "github.com/portainer/portainer/api/git/types"
 	models "github.com/portainer/portainer/api/http/models/kubernetes"
 	"github.com/portainer/portainer/api/roar"
+	"github.com/portainer/portainer/pkg/agentsign"
 	"github.com/portainer/portainer/pkg/featureflags"
 	httperror "github.com/portainer/portainer/pkg/libhttp/error"
 
@@ -1775,6 +1776,7 @@ type (
 		EncodedPublicKey() string
 		PEMHeaders() (string, string)
 		CreateSignature(message string) (string, error)
+		SignRequest(r *http.Request, body []byte, reason agentsign.Reason) error
 	}
 
 	// DockerSnapshotter represents a service used to create Docker environment(endpoint) snapshots
@@ -1973,7 +1975,7 @@ type (
 		GetNamespaces() (map[string]K8sNamespaceInfo, error)
 		CombineNamespaceWithResourceQuota(namespace K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
 		DeleteNamespace(namespaceName string) (*corev1.Namespace, error)
-		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, w http.ResponseWriter) *httperror.HandlerError
+		CombineNamespacesWithResourceQuotas(namespaces map[string]K8sNamespaceInfo, resourceQuotas *[]corev1.ResourceQuota, w http.ResponseWriter) *httperror.HandlerError
 		ConvertNamespaceMapToSlice(namespaces map[string]K8sNamespaceInfo) []K8sNamespaceInfo
 
 		// NodeLimits
@@ -2239,7 +2241,7 @@ const (
 )
 
 // List of supported features
-var SupportedFeatureFlags = []featureflags.Feature{"hsts", "csp"}
+var SupportedFeatureFlags = []featureflags.Feature{"hsts"}
 
 const (
 	_ AuthenticationMethod = iota
