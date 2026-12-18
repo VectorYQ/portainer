@@ -1,22 +1,21 @@
 package docker
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/docker/client"
+	"github.com/portainer/portainer/api/http/proxy/factory/dockerhub"
 	"github.com/portainer/portainer/api/http/proxy/factory/utils"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
@@ -99,11 +98,13 @@ func (transport *Transport) RoundTrip(request *http.Request) (*http.Response, er
 var prefixProxyFuncMap = map[string]func(*Transport, *http.Request, string) (*http.Response, error){
 	"browse":     (*Transport).proxyAgentBrowseRequest,
 	"build":      (*Transport).proxyBuildRequest,
+	"commit":     (*Transport).proxyCommitRequest,
 	"configs":    (*Transport).proxyConfigRequest,
 	"containers": (*Transport).proxyContainerRequest,
 	"exec":       (*Transport).proxyExecRequest,
 	"images":     (*Transport).proxyImageRequest,
-	"key":        (*Transport).proxyAgentAdministratorRequest,
+	"key":        (*Transport).proxyAdministratorRequest,
+	"libpod":     (*Transport).proxyAdministratorRequest,
 	"networks":   (*Transport).proxyNetworkRequest,
 	"nodes":      (*Transport).proxyNodeRequest,
 	"secrets":    (*Transport).proxySecretRequest,
@@ -129,6 +130,14 @@ var adminOnlyRoutes = []route{
 	{http.MethodPost, regexp.MustCompile(`^/plugins/.+/set$`)},
 	{http.MethodPost, regexp.MustCompile(`^/plugins/create$`)},
 	{http.MethodDelete, regexp.MustCompile(`^/plugins/.+$`)},
+}
+
+var agentWebsocketPrefixes = []string{"/websocket", "/v1/websocket", "/v2/websocket"}
+
+func isAgentWebsocketRoute(unversionedPath string) bool {
+	return slices.ContainsFunc(agentWebsocketPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(unversionedPath, prefix)
+	})
 }
 
 func isAdminOnlyRoute(method string, path string) bool {
@@ -166,6 +175,10 @@ func (transport *Transport) proxyDockerRequest(request *http.Request, fipsMode b
 		request.Header.Set(portainer.PortainerAgentSignatureHeader, signature)
 	}
 
+	if isAgentWebsocketRoute(unversionedPath) {
+		return transport.administratorOperation(request)
+	}
+
 	// from    : /containers/{id}/json
 	// trim to : containers/{id}/json
 	// pick    : [ containers, {id}, json ][0]
@@ -197,57 +210,52 @@ func (transport *Transport) executeDockerRequest(request *http.Request) (*http.R
 	return response, err
 }
 
+// The agent serves these routes itself, matching each as a plain prefix of the
+// path. It passes any other path under /v1 or /v2 to the engine unchanged, and
+// Podman reads v1 and v2 as API versions, so the rest is the engine's own API.
+var (
+	agentV1Routes = []string{"/v1/agents", "/v1/browse", "/v1/host", "/v1/websocket"}
+	agentV2Routes = []string{"/v2/agents", "/v2/browse", "/v2/dockerhub", "/v2/host", "/v2/kubernetes", "/v2/ping", "/v2/websocket"}
+)
+
+func hasAnyPrefix(requestPath string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool {
+		return strings.HasPrefix(requestPath, prefix)
+	})
+}
+
 func (transport *Transport) proxyAgentRequest(r *http.Request, unversionedPath string) (*http.Response, error) {
+	if !hasAnyPrefix(unversionedPath, agentV2Routes) {
+		return transport.administratorOperation(r)
+	}
+
 	requestPath := strings.TrimPrefix(unversionedPath, "/v2")
 
 	switch {
 	case strings.HasPrefix(requestPath, "/browse"):
 		return transport.proxyAgentBrowseRequest(r, requestPath)
 	case strings.HasPrefix(requestPath, "/dockerhub"):
-		requestPath, registryIdString := path.Split(r.URL.Path)
-
-		registryID, err := strconv.Atoi(registryIdString)
-		if err != nil {
-			return nil, fmt.Errorf("missing registry id: %w", err)
-		}
-
-		r.URL.Path = strings.TrimSuffix(requestPath, "/")
-
-		registry := &portainer.Registry{
-			Type: portainer.DockerHubRegistry,
-		}
-
-		if registryID != 0 {
-			registry, err = transport.dataStore.Registry().Read(portainer.RegistryID(registryID))
-			if err != nil {
-				return nil, fmt.Errorf("failed fetching registry: %w", err)
-			}
-		}
-
-		if registry.Type != portainer.DockerHubRegistry {
-			return nil, errors.New("Invalid registry type")
-		}
-
-		newBody, err := json.Marshal(registry)
-		if err != nil {
+		err := dockerhub.RewriteStatusRequest(r, transport.dataStore, nil, transport.endpoint.ID)
+		if errors.Is(err, dockerhub.ErrRegistryAccessDenied) {
+			return utils.WriteAccessDeniedResponse()
+		} else if err != nil {
 			return nil, err
 		}
-
-		r.Method = http.MethodPost
-
-		r.Body = io.NopCloser(bytes.NewReader(newBody))
-		r.ContentLength = int64(len(newBody))
 	}
 
 	return transport.executeDockerRequest(r)
 }
 
-func (transport *Transport) proxyAgentAdministratorRequest(r *http.Request, _ string) (*http.Response, error) {
+func (transport *Transport) proxyAdministratorRequest(r *http.Request, _ string) (*http.Response, error) {
 	return transport.administratorOperation(r)
 }
 
 // The agent's v1 API takes the volume from the path: /v1/browse/{volumeID}/{action}.
 func (transport *Transport) proxyAgentV1Request(r *http.Request, unversionedPath string) (*http.Response, error) {
+	if !hasAnyPrefix(unversionedPath, agentV1Routes) {
+		return transport.administratorOperation(r)
+	}
+
 	browsePath, isBrowse := strings.CutPrefix(unversionedPath, "/v1/browse")
 	if !isBrowse {
 		return transport.executeDockerRequest(r)
@@ -349,6 +357,15 @@ func (transport *Transport) proxyContainerRequest(request *http.Request, unversi
 	}
 }
 
+func (transport *Transport) proxyCommitRequest(request *http.Request, _ string) (*http.Response, error) {
+	containerIDs := request.URL.Query()["container"]
+	if len(containerIDs) != 1 || containerIDs[0] == "" {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	return transport.restrictedResourceOperation(request, containerIDs[0], containerIDs[0], portainer.ContainerResourceControl, false)
+}
+
 func (transport *Transport) proxyExecRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
 	execID := path.Base(path.Dir(unversionedPath))
 
@@ -424,10 +441,6 @@ func (transport *Transport) proxyServiceRequest(request *http.Request, unversion
 				return transport.decorateServiceUpdateOperation(request, serviceID)
 			}
 
-			if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
-				return nil, err
-			}
-
 			return transport.restrictedResourceOperation(request, serviceID, serviceID, portainer.ServiceResourceControl, false)
 		} else if match, _ := path.Match("/services/*", requestPath); match {
 			// Handle /services/{id} requests
@@ -475,6 +488,9 @@ func (transport *Transport) proxyNetworkRequest(request *http.Request, unversion
 
 	case "/networks":
 		return transport.rewriteOperation(request, transport.networkListOperation)
+
+	case "/networks/prune":
+		return transport.administratorOperation(request)
 	}
 
 	// Assume /networks/{id} or /networks/{id}/{action}, where {id} may contain slashes
@@ -645,27 +661,29 @@ func (transport *Transport) proxyImageRequest(request *http.Request, unversioned
 
 	switch requestPath {
 	case "/images/create":
-		return transport.replaceRegistryAuthenticationHeader(request)
+		return transport.replaceRegistryAuthenticationHeader(request, request.URL.Query().Get("fromImage"))
 	case "/images/prune":
 		return transport.administratorOperation(request)
 	default:
 		if path.Base(requestPath) == "push" && request.Method == http.MethodPost {
-			return transport.replaceRegistryAuthenticationHeader(request)
+			image := strings.TrimSuffix(strings.TrimPrefix(requestPath, "/images/"), "/push")
+
+			return transport.replaceRegistryAuthenticationHeader(request, image)
 		}
 
 		return transport.executeDockerRequest(request)
 	}
 }
 
-func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request) (*http.Response, error) {
-	if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
+func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request, image string) (*http.Response, error) {
+	if err := transport.decorateRegistryAuthenticationHeader(request, image); err != nil {
 		return nil, err
 	}
 
 	return transport.decorateGenericResourceCreationOperation(request, serviceObjectIdentifier, portainer.ServiceResourceControl)
 }
 
-func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request) error {
+func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request, image string) error {
 	accessContext, err := transport.createRegistryAccessContext(request)
 	if err != nil {
 		return err
@@ -701,7 +719,7 @@ func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.R
 		return nil
 	}
 
-	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, accessContext)
+	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, image, accessContext)
 	if err != nil {
 		return err
 	}
